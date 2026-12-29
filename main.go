@@ -3,8 +3,10 @@ package main
 import (
 	"cmp"
 	"container/heap"
+	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -13,8 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +41,10 @@ type User struct {
 	Email     string     `json:"email"`
 	Password  string     `json:"password"`
 	Guardians []Guardian `json:"guardians"`
+	Provider  string     `json:"provider,omitempty"`
+	GoogleSub string     `json:"google_sub,omitempty"`
+	AppleSub  string     `json:"apple_sub,omitempty"`
+	AvatarURL string     `json:"avatar_url,omitempty"`
 }
 
 type Session struct {
@@ -488,6 +496,10 @@ func main() {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "account not found, please sign up first"})
 			return
 		}
+		if strings.HasPrefix(user.Password, "oauth$") {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "this account uses Google or Apple Sign-In"})
+			return
+		}
 		ok, needsUpgrade := verifyPassword(req.Password, user.Password)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid email or password"})
@@ -527,6 +539,8 @@ func main() {
 			"guardians": nonNilGuardians(u.Guardians),
 		})
 	})
+
+	registerSocialAuthRoutes(mux)
 
 	mux.HandleFunc("GET /v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
 		email, _, ok := authenticate(w, r)
@@ -732,4 +746,470 @@ func main() {
 	}
 	log.Printf("Sakhi-Suraksha Backend v3 running on :%s (db=%s)", port, dbFile)
 	log.Fatal(srv.ListenAndServe())
+}
+
+const (
+	defaultGoogleClientID = "435236537678-nk6smsg0gdtqre68au2va1pd2mf4p1s0.apps.googleusercontent.com"
+	googleJWKSURL         = "https://www.googleapis.com/oauth2/v3/certs"
+	appleJWKSURL          = "https://appleid.apple.com/auth/keys"
+)
+
+type jwkKey struct {
+	Kid string `json:"kid"`
+	Kty string `json:"kty"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
+type jwksEntry struct {
+	keys        map[string]*rsa.PublicKey
+	expiresAt   time.Time
+	lastRefresh time.Time
+}
+
+type oauthClaims struct {
+	Iss           string `json:"iss"`
+	Aud           any    `json:"aud"`
+	Sub           string `json:"sub"`
+	Email         string `json:"email"`
+	EmailVerified any    `json:"email_verified"`
+	Name          string `json:"name"`
+	Picture       string `json:"picture"`
+	Exp           int64  `json:"exp"`
+	Iat           int64  `json:"iat"`
+}
+
+var (
+	jwksHTTPClient = &http.Client{Timeout: 8 * time.Second}
+	jwksMu         sync.Mutex
+	jwksCache      = map[string]*jwksEntry{}
+)
+
+func parseClientIDList(envKey string, fallback []string) []string {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback
+	}
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return fallback
+	}
+	return out
+}
+
+func parseCacheMaxAge(cc string) time.Duration {
+	for _, part := range strings.Split(cc, ",") {
+		p := strings.TrimSpace(strings.ToLower(part))
+		if strings.HasPrefix(p, "max-age=") {
+			if secs, err := strconv.Atoi(strings.TrimPrefix(p, "max-age=")); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d < 5*time.Minute {
+					return 5 * time.Minute
+				}
+				if d > 6*time.Hour {
+					return 6 * time.Hour
+				}
+				return d
+			}
+		}
+	}
+	return time.Hour
+}
+
+func parseRSAPublicKey(k jwkKey) (*rsa.PublicKey, error) {
+	if k.Kty != "RSA" || k.N == "" || k.E == "" {
+		return nil, errors.New("unsupported JWK key")
+	}
+	nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+	if err != nil || len(nBytes) == 0 {
+		return nil, errors.New("invalid JWK modulus")
+	}
+	eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+	if err != nil || len(eBytes) == 0 || len(eBytes) > 4 {
+		return nil, errors.New("invalid JWK exponent")
+	}
+	eVal := 0
+	for _, b := range eBytes {
+		eVal = (eVal << 8) | int(b)
+	}
+	if eVal < 3 || eVal%2 == 0 {
+		return nil, errors.New("invalid RSA exponent value")
+	}
+	n := new(big.Int).SetBytes(nBytes)
+	if n.BitLen() < 2048 {
+		return nil, errors.New("RSA modulus too small")
+	}
+	return &rsa.PublicKey{N: n, E: eVal}, nil
+}
+
+func fetchJWKS(jwksURL string) (map[string]*rsa.PublicKey, time.Duration, error) {
+	resp, err := jwksHTTPClient.Get(jwksURL)
+	if err != nil {
+		return nil, 0, fmt.Errorf("fetch JWKS: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("JWKS returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, 0, fmt.Errorf("read JWKS: %w", err)
+	}
+	var payload struct {
+		Keys []jwkKey `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, 0, fmt.Errorf("decode JWKS: %w", err)
+	}
+	keys := make(map[string]*rsa.PublicKey, len(payload.Keys))
+	for _, k := range payload.Keys {
+		if k.Kid == "" {
+			continue
+		}
+		if pub, err := parseRSAPublicKey(k); err == nil {
+			keys[k.Kid] = pub
+		}
+	}
+	if len(keys) == 0 {
+		return nil, 0, errors.New("no valid RSA keys in JWKS")
+	}
+	return keys, parseCacheMaxAge(resp.Header.Get("Cache-Control")), nil
+}
+
+func getJWKSPublicKey(jwksURL, kid string) (*rsa.PublicKey, error) {
+	now := time.Now()
+	jwksMu.Lock()
+	entry := jwksCache[jwksURL]
+	if entry != nil && now.Before(entry.expiresAt) {
+		if pub, ok := entry.keys[kid]; ok {
+			jwksMu.Unlock()
+			return pub, nil
+		}
+		if now.Sub(entry.lastRefresh) < time.Minute {
+			jwksMu.Unlock()
+			return nil, errors.New("signing key not found")
+		}
+	}
+	jwksMu.Unlock()
+
+	keys, ttl, err := fetchJWKS(jwksURL)
+	if err != nil {
+		return nil, err
+	}
+	jwksMu.Lock()
+	jwksCache[jwksURL] = &jwksEntry{
+		keys:        keys,
+		expiresAt:   time.Now().Add(ttl),
+		lastRefresh: time.Now(),
+	}
+	pub, ok := keys[kid]
+	jwksMu.Unlock()
+	if !ok {
+		return nil, errors.New("signing key not found in JWKS")
+	}
+	return pub, nil
+}
+
+func parseBoolClaim(raw any) bool {
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	default:
+		return false
+	}
+}
+
+func parseAudienceMatch(raw any, allowed []string) bool {
+	contains := func(target string) bool {
+		for _, a := range allowed {
+			if target == a {
+				return true
+			}
+		}
+		return false
+	}
+	switch v := raw.(type) {
+	case string:
+		return contains(v)
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && contains(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func verifyRS256IDToken(idToken, jwksURL string, allowedIssuers, allowedAudiences []string) (*oauthClaims, error) {
+	parts := strings.Split(strings.TrimSpace(idToken), ".")
+	if len(parts) != 3 {
+		return nil, errors.New("invalid token format")
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("invalid token header encoding")
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
+		return nil, errors.New("invalid token header")
+	}
+	if header.Alg != "RS256" || header.Kid == "" {
+		return nil, errors.New("unsupported token algorithm or missing key id")
+	}
+	pubKey, err := getJWKSPublicKey(jwksURL, header.Kid)
+	if err != nil {
+		return nil, err
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, errors.New("invalid token signature encoding")
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, sum[:], sigBytes); err != nil {
+		return nil, errors.New("invalid token signature")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid token payload encoding")
+	}
+	var claims oauthClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, errors.New("invalid token payload")
+	}
+
+	issuerOK := false
+	for _, iss := range allowedIssuers {
+		if claims.Iss == iss {
+			issuerOK = true
+			break
+		}
+	}
+	if !issuerOK {
+		return nil, errors.New("invalid token issuer")
+	}
+	if !parseAudienceMatch(claims.Aud, allowedAudiences) {
+		return nil, errors.New("invalid token audience")
+	}
+	nowUnix := time.Now().Unix()
+	if claims.Exp == 0 || nowUnix > claims.Exp+60 {
+		return nil, errors.New("token has expired")
+	}
+	if claims.Iat > nowUnix+300 {
+		return nil, errors.New("token issued in the future")
+	}
+	if strings.TrimSpace(claims.Sub) == "" {
+		return nil, errors.New("token missing subject")
+	}
+	return &claims, nil
+}
+
+func cleanDisplayName(claimName, reqName, email string) string {
+	name := strings.TrimSpace(claimName)
+	if name == "" {
+		name = strings.TrimSpace(reqName)
+	}
+	if name == "" {
+		if idx := strings.Index(email, "@"); idx > 0 {
+			name = strings.TrimSpace(email[:idx])
+		}
+	}
+	if name == "" {
+		return "Sakhi"
+	}
+	runes := []rune(name)
+	if len(runes) > 80 {
+		name = string(runes[:80])
+	}
+	return name
+}
+
+func handleOAuthLogin(w http.ResponseWriter, provider string, claims *oauthClaims, reqName string) {
+	email := normalizeEmail(claims.Email)
+	emailVerified := parseBoolClaim(claims.EmailVerified)
+	if provider == "google" {
+		if !isValidEmail(email) || !emailVerified {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "verified Google email is required"})
+			return
+		}
+	}
+
+	token, err := generateToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+		return
+	}
+
+	isNewUser := false
+	var userKey string
+	var user User
+	var exists bool
+
+	mu.Lock()
+	for k, u := range db.Users {
+		if (provider == "google" && u.GoogleSub == claims.Sub) ||
+			(provider == "apple" && u.AppleSub == claims.Sub) {
+			userKey = k
+			user = u
+			exists = true
+			break
+		}
+	}
+	if !exists && isValidEmail(email) && (provider == "google" || emailVerified) {
+		if u, ok := db.Users[email]; ok {
+			if (provider == "google" && u.GoogleSub != "" && u.GoogleSub != claims.Sub) ||
+				(provider == "apple" && u.AppleSub != "" && u.AppleSub != claims.Sub) {
+				mu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "email is already linked to a different " + provider + " account"})
+				return
+			}
+			userKey = email
+			user = u
+			exists = true
+		}
+	}
+
+	if !exists {
+		if !isValidEmail(email) {
+			mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "email missing from sign-in token; remove app in account settings and try again"})
+			return
+		}
+		isNewUser = true
+		userKey = email
+		user = User{
+			Name:      cleanDisplayName(claims.Name, reqName, email),
+			Email:     email,
+			Password:  "oauth$",
+			Guardians: []Guardian{},
+			Provider:  provider,
+			AvatarURL: strings.TrimSpace(claims.Picture),
+		}
+		if provider == "google" {
+			user.GoogleSub = claims.Sub
+		} else {
+			user.AppleSub = claims.Sub
+		}
+	} else {
+		if provider == "google" && user.GoogleSub == "" {
+			user.GoogleSub = claims.Sub
+		}
+		if provider == "apple" && user.AppleSub == "" {
+			user.AppleSub = claims.Sub
+		}
+		if user.Provider == "" {
+			user.Provider = provider
+		}
+		if user.AvatarURL == "" && strings.TrimSpace(claims.Picture) != "" {
+			user.AvatarURL = strings.TrimSpace(claims.Picture)
+		}
+		if strings.TrimSpace(user.Name) == "" || user.Name == "Sakhi" {
+			user.Name = cleanDisplayName(claims.Name, reqName, user.Email)
+		}
+	}
+
+	db.Users[userKey] = user
+	db.Sessions[hashToken(token)] = Session{
+		Email:     userKey,
+		ExpiresAt: time.Now().UTC().Add(sessionTTL).Format(time.RFC3339),
+	}
+	saveDB()
+	mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "authenticated",
+		"token":       token,
+		"user":        user.Email,
+		"name":        user.Name,
+		"guardians":   nonNilGuardians(user.Guardians),
+		"avatar_url":  user.AvatarURL,
+		"is_new_user": isNewUser,
+	})
+}
+
+func prewarmSocialJWKS() {
+	if keys, ttl, err := fetchJWKS(googleJWKSURL); err == nil {
+		jwksMu.Lock()
+		jwksCache[googleJWKSURL] = &jwksEntry{keys: keys, expiresAt: time.Now().Add(ttl), lastRefresh: time.Now()}
+		jwksMu.Unlock()
+	}
+	if len(parseClientIDList("APPLE_CLIENT_IDS", nil)) > 0 {
+		if keys, ttl, err := fetchJWKS(appleJWKSURL); err == nil {
+			jwksMu.Lock()
+			jwksCache[appleJWKSURL] = &jwksEntry{keys: keys, expiresAt: time.Now().Add(ttl), lastRefresh: time.Now()}
+			jwksMu.Unlock()
+		}
+	}
+}
+
+func registerSocialAuthRoutes(mux *http.ServeMux) {
+	go prewarmSocialJWKS()
+
+	mux.HandleFunc("POST /v1/auth/google", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IDToken      string `json:"id_token"`
+			IDTokenCamel string `json:"idToken"`
+			Name         string `json:"name"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		rawToken := strings.TrimSpace(req.IDToken)
+		if rawToken == "" {
+			rawToken = strings.TrimSpace(req.IDTokenCamel)
+		}
+		if rawToken == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id_token is required"})
+			return
+		}
+		allowed := parseClientIDList("GOOGLE_CLIENT_IDS", []string{defaultGoogleClientID})
+		claims, err := verifyRS256IDToken(rawToken, googleJWKSURL, []string{"https://accounts.google.com", "accounts.google.com"}, allowed)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Google token verification failed: " + err.Error()})
+			return
+		}
+		handleOAuthLogin(w, "google", claims, req.Name)
+	})
+
+	mux.HandleFunc("POST /v1/auth/apple", func(w http.ResponseWriter, r *http.Request) {
+		allowed := parseClientIDList("APPLE_CLIENT_IDS", nil)
+		if len(allowed) == 0 {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Apple Sign-In is not configured on the server yet"})
+			return
+		}
+		var req struct {
+			IdentityToken string `json:"identity_token"`
+			IDToken       string `json:"id_token"`
+			Name          string `json:"name"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		rawToken := strings.TrimSpace(req.IdentityToken)
+		if rawToken == "" {
+			rawToken = strings.TrimSpace(req.IDToken)
+		}
+		if rawToken == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "identity_token is required"})
+			return
+		}
+		claims, err := verifyRS256IDToken(rawToken, appleJWKSURL, []string{"https://appleid.apple.com"}, allowed)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Apple token verification failed: " + err.Error()})
+			return
+		}
+		handleOAuthLogin(w, "apple", claims, req.Name)
+	})
 }
